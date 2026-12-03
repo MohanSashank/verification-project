@@ -1,0 +1,199 @@
+name: opspilot-verification-lab
+
+services:
+  database:
+    image: postgres:16-alpine
+    profiles: ["lab"]
+    environment:
+      POSTGRES_DB: verification_lab
+      POSTGRES_USER: verification_lab
+      POSTGRES_PASSWORD: ${LAB_POSTGRES_PASSWORD:?Set LAB_POSTGRES_PASSWORD in verification-lab/.env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U verification_lab -d verification_lab"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - lab-database:/var/lib/postgresql/data
+    networks:
+      - lab-backend
+    mem_limit: 512m
+    cpus: 0.75
+    restart: unless-stopped
+    logging: &bounded-logging
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+
+  schema-init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["lab"]
+    command: ["python", "-m", "lab", "init-db"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://verification_lab:${LAB_POSTGRES_PASSWORD:?Set LAB_POSTGRES_PASSWORD in verification-lab/.env}@database:5432/verification_lab
+      SERVICE_NAME: verification-schema-init
+      DEPLOYMENT_ENVIRONMENT: local
+    depends_on:
+      database:
+        condition: service_healthy
+    networks:
+      - lab-backend
+    mem_limit: 192m
+    cpus: 0.5
+    restart: "no"
+    logging: *bounded-logging
+
+  order-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["lab"]
+    command: ["python", "-m", "lab", "order-api"]
+    environment: &app-environment
+      DATABASE_URL: postgresql+asyncpg://verification_lab:${LAB_POSTGRES_PASSWORD:?Set LAB_POSTGRES_PASSWORD in verification-lab/.env}@database:5432/verification_lab
+      DEPLOYMENT_ENVIRONMENT: local
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${LAB_OTEL_ENDPOINT:-}
+      FAULT_INJECTION_ENABLED: ${FAULT_INJECTION_ENABLED:-false}
+      FAULT_INJECTION_TOKEN: ${FAULT_INJECTION_TOKEN:-}
+      SERVICE_TIMEOUT_SECONDS: "2"
+    depends_on: &app-dependencies
+      database:
+        condition: service_healthy
+      schema-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${LAB_API_PORT:-18080}:8080"
+    networks:
+      - lab-backend
+      - lab-edge
+      - lab-telemetry
+    healthcheck: &app-healthcheck
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=2)"
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 15s
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    mem_limit: 256m
+    cpus: 0.75
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  inventory:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["lab"]
+    command: ["python", "-m", "lab", "inventory"]
+    environment:
+      <<: *app-environment
+      SERVICE_NAME: verification-inventory
+    depends_on: *app-dependencies
+    networks:
+      - lab-backend
+      - lab-telemetry
+    healthcheck: *app-healthcheck
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    mem_limit: 192m
+    cpus: 0.5
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  payment:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["lab"]
+    command: ["python", "-m", "lab", "payment"]
+    environment:
+      <<: *app-environment
+      SERVICE_NAME: verification-payment
+    depends_on: *app-dependencies
+    networks:
+      - lab-backend
+      - lab-telemetry
+    healthcheck: *app-healthcheck
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    mem_limit: 192m
+    cpus: 0.5
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  notification:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["lab"]
+    command: ["python", "-m", "lab", "notification"]
+    environment:
+      <<: *app-environment
+      SERVICE_NAME: verification-notification
+    depends_on: *app-dependencies
+    networks:
+      - lab-backend
+      - lab-telemetry
+    healthcheck: *app-healthcheck
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    mem_limit: 192m
+    cpus: 0.5
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["lab"]
+    command: ["python", "-m", "lab", "worker"]
+    environment:
+      <<: *app-environment
+      SERVICE_NAME: verification-fulfillment
+      INVENTORY_URL: http://inventory:8080
+      PAYMENT_URL: http://payment:8080
+      NOTIFICATION_URL: http://notification:8080
+      WORKER_POLL_SECONDS: "1"
+      WORKER_LEASE_SECONDS: "30"
+      WORKER_MAX_ATTEMPTS: "5"
+    depends_on: *app-dependencies
+    networks:
+      - lab-backend
+      - lab-telemetry
+    healthcheck: *app-healthcheck
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    mem_limit: 256m
+    cpus: 0.75
+    restart: unless-stopped
+    logging: *bounded-logging
+
+volumes:
+  lab-database:
+
+networks:
+  lab-backend:
+    internal: true
+  lab-edge: {}
+  lab-telemetry:
+    name: opspilot-telemetry
+    external: true
